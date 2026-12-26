@@ -64,6 +64,7 @@ class Config:
             bot_name=os.getenv("BOT_NAME", "SoulTalk"),
             db_path=os.getenv("DB_PATH", "soultalk.db"),
             ds_model=os.getenv("DS_MODEL", "deepseek-chat"),
+            ds_base=os.getenv("DS_BASE", "https://api.deepseek.com/v1").strip(),
         )
 
 
