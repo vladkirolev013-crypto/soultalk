@@ -628,7 +628,14 @@ class SoulTalkBot:
                     self.bot.send_message(chat_id, self.payment_text(role))
                 else:
                     # доступ есть на другого специалиста
-                    self.bot.send_message(chat_id, self.payment_text(role))
+                    cur = ROLES_PROMPT_TITLE.get(row["paid_role"] or "", "")
+                    new = ROLES_PROMPT_TITLE.get(role, "")
+                    self.bot.send_message(
+                        chat_id,
+                        "✨ Сейчас у тебя открыт доступ к: " + cur + ".\n"
+                        "Чтобы говорить с «" + new + "», нужен отдельный тариф (или тариф «все специалисты»).\n\n"
+                        + self.payment_text(role),
+                    )
 
         # ---- обычные сообщения ----
         @bot.message_handler(content_types=["text"])
@@ -652,7 +659,17 @@ class SoulTalkBot:
                 bot.send_message(m.chat.id, "Передал модератору — как только проверит перевод, доступ откроется. Обычно это быстро 🙂")
                 return
             if not self.can_chat(row, role):
-                bot.send_message(m.chat.id, self.payment_text(role))
+                if self.has_any_access(row) and row["paid_role"]:
+                    cur = ROLES_PROMPT_TITLE.get(row["paid_role"], "")
+                    new = ROLES_PROMPT_TITLE.get(role, "")
+                    bot.send_message(
+                        m.chat.id,
+                        "✨ Сейчас у тебя открыт доступ к: " + cur + ".\n"
+                        "Чтобы говорить с «" + new + "», нужен отдельный тариф (или тариф «все специалисты»).\n\n"
+                        + self.payment_text(role),
+                    )
+                else:
+                    bot.send_message(m.chat.id, self.payment_text(role))
                 return
             try:
                 history = self.db.get_history(m.chat.id, role)
