@@ -663,7 +663,7 @@ class SoulTalkBot:
                 return
             self.db.add_history(m.chat.id, role, "u", text)
             self.db.add_history(m.chat.id, role, "a", reply)
-            bot.send_message(m.chat.id, reply)
+            bot.send_message(m.chat.id, reply, reply_markup=self.roles_kb())
 
         @bot.message_handler(content_types=["sticker", "voice", "photo", "audio", "video"])
         def on_other(m):
