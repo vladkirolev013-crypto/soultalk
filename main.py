@@ -224,7 +224,6 @@ class DB:
                 """
             )
             self._conn.commit()
-
     def get(self, user_id: int):
         with self._lock:
             cur = self._conn.execute("SELECT * FROM users WHERE user_id=?", (user_id,))
@@ -411,8 +410,8 @@ class SoulTalkBot:
         self.db = DB(config.db_path)
         self.ds = DeepSeek(config.ds_api_key, config.ds_model, config.ds_base)
         self._watcher_stop = threading.Event()
+        self._pending_pay = {}
         self._register_handlers()
-
     # ---- доступ ----
     def can_chat(self, row, role: str) -> bool:
         if row["paid_all"] == 1:
@@ -453,23 +452,38 @@ class SoulTalkBot:
             + mod_line
         )
 
-    def notify_moderator_paid(self, user_id: int, name: str, username: str, role: str) -> None:
+    def notify_moderator_paid(self, user_id: int, name: str, username: str, role: str, code: str) -> None:
         title = ROLES_PROMPT_TITLE.get(role, role)
         msg = (
             "💳 Заявка на оплату\n"
             "Пользователь: " + str(user_id) + " (" + name + (" @" + username if username else "") + ")\n"
-            "Роль: " + title + "\n"
-            "Говорит, что перевёл оплату.\n"
-            "Проверь перевод и открой доступ:\n"
-            "/grant " + str(user_id) + " 24 one  — один специалист\n"
-            "/grant " + str(user_id) + " 24 all  — все специалисты"
+            "Выбранный специалист: " + title + "\n"
+            "Код платежа: " + code + "\n"
+            "Проверь поступление по СБП и жми кнопку:\n"
+            "• 50 ₽ — «Один — 24 ч»\n"
+            "• 200 ₽ — «Все — 24 ч»\n"
+            "• 300 ₽ — «Все — 3 дня»\n"
+            "Скриншот перевода, если клиент пришлёт, придёт следующим сообщением.\n\n"
+            "Командой тоже можно: /grant " + str(user_id) + " 24 one|all"
         )
+        kb = self.pay_confirm_kb(user_id)
         for mid in self.config.moderator_ids:
             try:
-                self.bot.send_message(mid, msg)
+                self.bot.send_message(mid, msg, reply_markup=kb)
             except Exception:
                 pass
 
+    def pay_confirm_kb(self, user_id: int) -> InlineKeyboardMarkup:
+        kb = InlineKeyboardMarkup()
+        kb.row(
+            InlineKeyboardButton("✅ Один — 24 ч", callback_data="payok:" + str(user_id) + ":one:24"),
+            InlineKeyboardButton("✅ Все — 24 ч", callback_data="payok:" + str(user_id) + ":all:24"),
+        )
+        kb.row(
+            InlineKeyboardButton("✅ Все — 3 дня (300 ₽)", callback_data="payok:" + str(user_id) + ":all:72"),
+        )
+        kb.row(InlineKeyboardButton("❌ Отклонить", callback_data="payno:" + str(user_id)))
+        return kb
     # ---- хендлеры ----
     def _register_handlers(self) -> None:
         bot = self.bot
@@ -604,6 +618,54 @@ class SoulTalkBot:
             else:
                 self.db.unban(uid)
                 bot.send_message(m.chat.id, "✅ " + str(uid) + " разблокирован.")
+        # ---- подтверждение оплаты модератором ----
+        @bot.callback_query_handler(func=lambda c: c.data.startswith("payok:") or c.data.startswith("payno:"))
+        def on_pay_callback(c):
+            if c.from_user.id not in cfg.moderator_ids:
+                self.bot.answer_callback_query(c.id, "Только для модератора.")
+                return
+            parts = c.data.split(":")
+            action = parts[0]
+            try:
+                uid = int(parts[1])
+            except (ValueError, IndexError):
+                self.bot.answer_callback_query(c.id, "Ошибка данных.")
+                return
+            if action == "payok":
+                mode = parts[2] if len(parts) > 2 else "all"
+                hours = float(parts[3]) if len(parts) > 3 else 24.0
+                row = self.db.get(uid)
+                role = (row["role"] if row else DEFAULT_ROLE)
+                if mode == "one" and row and row["paid_role"]:
+                    role = row["paid_role"]
+                until = self.db.grant(uid, hours, mode, role)
+                if not until:
+                    self.bot.answer_callback_query(c.id, "Пользователь не найден.")
+                    return
+                from datetime import datetime
+                dt = datetime.fromtimestamp(until).strftime("%d.%m %H:%M")
+                scope = "все специалисты" if mode == "all" else "специалист: " + ROLES_PROMPT_TITLE.get(role, role)
+                self.bot.edit_message_text(
+                    chat_id=c.message.chat.id,
+                    message_id=c.message.message_id,
+                    text="✅ Доступ выдан: " + str(uid) + " — " + scope + ", до " + dt + ".",
+                )
+                try:
+                    bot.send_message(uid, "✨ Оплата подтверждена — доступ открыт! Возвращайся к разговору: выбери специалиста или просто напиши.", reply_markup=self.roles_kb())
+                except Exception:
+                    pass
+                self.bot.answer_callback_query(c.id, "Доступ открыт.")
+            else:
+                self.bot.edit_message_text(
+                    chat_id=c.message.chat.id,
+                    message_id=c.message.message_id,
+                    text="❌ Заявка " + str(uid) + " отклонена модератором.",
+                )
+                try:
+                    bot.send_message(uid, "Модератор пока не нашёл твой перевод. Проверь сумму и номер, и пришли снова «оплатил» — я передам заново.")
+                except Exception:
+                    pass
+                self.bot.answer_callback_query(c.id, "Отклонено.")
 
         # ---- выбор роли ----
         @bot.callback_query_handler(func=lambda c: c.data.startswith("role:"))
@@ -636,7 +698,6 @@ class SoulTalkBot:
                         "Чтобы говорить с «" + new + "», нужен отдельный тариф (или тариф «все специалисты»).\n\n"
                         + self.payment_text(role),
                     )
-
         # ---- обычные сообщения ----
         @bot.message_handler(content_types=["text"])
         def on_text(m):
@@ -655,8 +716,10 @@ class SoulTalkBot:
             role = row["role"] if row["role"] in ROLE_PROMPTS else DEFAULT_ROLE
             # заявка на оплату
             if low in ("оплатил", "оплатила", "оплатил(а)"):
-                self.notify_moderator_paid(m.chat.id, (m.from_user.first_name or ""), (m.from_user.username or ""), role)
-                bot.send_message(m.chat.id, "Передал модератору — как только проверит перевод, доступ откроется. Обычно это быстро 🙂")
+                code = str(m.chat.id)[-4:].zfill(4)
+                self._pending_pay[m.chat.id] = time.time()
+                self.notify_moderator_paid(m.chat.id, (m.from_user.first_name or ""), (m.from_user.username or ""), role, code)
+                bot.send_message(m.chat.id, "Принял! Переведи сумму по СБП и обязательно добавь в сообщение к переводу код " + code + " — так я свяжу оплату именно с тобой. После перевода пришли мне скриншот, если несложно — модератор подтвердит быстрее. Как проверит, доступ откроется сам 🙂")
                 return
             if not self.can_chat(row, role):
                 if self.has_any_access(row) and row["paid_role"]:
@@ -682,7 +745,23 @@ class SoulTalkBot:
             self.db.add_history(m.chat.id, role, "a", reply)
             bot.send_message(m.chat.id, reply, reply_markup=self.roles_kb())
 
-        @bot.message_handler(content_types=["sticker", "voice", "photo", "audio", "video"])
+        @bot.message_handler(content_types=["photo"])
+        def on_photo(m):
+            if m.from_user.id in cfg.moderator_ids:
+                return
+            if self._pending_pay.get(m.chat.id, 0) < time.time() - 6 * 3600:
+                self.bot.send_message(m.chat.id, "Пока умею только текст 🙂 Напиши словами.")
+                return
+            note = "🖼 Скриншот перевода от " + str(m.chat.id) + " (" + (m.from_user.first_name or "") + ", код платежа " + str(m.chat.id)[-4:].zfill(4) + ")"
+            for mid in cfg.moderator_ids:
+                try:
+                    self.bot.forward_message(mid, m.chat.id, m.message_id)
+                    self.bot.send_message(mid, note)
+                except Exception:
+                    pass
+            self.bot.send_message(m.chat.id, "Скриншот получил — передал модератору. Как проверит перевод, доступ откроется 🙂")
+
+        @bot.message_handler(content_types=["sticker", "voice", "audio", "video"])
         def on_other(m):
             self.bot.send_message(m.chat.id, "Пока умею только текст 🙂 Напиши словами.")
 
