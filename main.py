@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -37,6 +38,7 @@ class Config:
     db_path: str
     ds_model: str
     ds_base: str = "https://api.deepseek.com/v1"
+    auto_open: bool = True
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -65,6 +67,7 @@ class Config:
             db_path=os.getenv("DB_PATH", "soultalk.db"),
             ds_model=os.getenv("DS_MODEL", "deepseek-chat"),
             ds_base=os.getenv("DS_BASE", "https://api.deepseek.com/v1").strip(),
+            auto_open=os.getenv("AUTO_OPEN_PAYMENTS", "0").strip() in ("1", "true", "yes"),
         )
 
 
@@ -122,8 +125,7 @@ ROLE_PROMPTS = {
             "При признаках серьёзного состояния (панические атаки, тяжёлая депрессия, зависимости) — мягко советуй живого специалиста.\n\n"
         ) + COMMON_RULES,
         "temp": 0.6,
-    },
-    "tarot": {
+    },    "tarot": {
         "title": "🔮 Таро Изольда",
         "system": (
             "Ты — Изольда, гадалка на картах Таро. Тонкая, загадочная, тёплая. Ты говоришь красиво и образно, "
@@ -192,7 +194,12 @@ class DB:
     def __init__(self, path: str):
         self.path = path
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(path, check_same_thread=False)
+        try:
+            self._conn = sqlite3.connect(path, check_same_thread=False)
+        except sqlite3.DatabaseError:
+            if os.path.exists(path):
+                os.replace(path, path + ".corrupt")
+            self._conn = sqlite3.connect(path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._init()
@@ -212,6 +219,16 @@ class DB:
                     reminded INTEGER NOT NULL DEFAULT 0,
                     first_name TEXT DEFAULT '',
                     username TEXT DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS payments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    amount REAL NOT NULL,
+                    hours REAL NOT NULL,
+                    mode TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'auto',
+                    status TEXT NOT NULL DEFAULT 'opened',
+                    ts REAL NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS history (
                     user_id INTEGER NOT NULL,
@@ -313,6 +330,39 @@ class DB:
             )
             return cur.fetchall()
 
+    def find_by_username(self, username: str):
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT * FROM users WHERE lower(username)=? ORDER BY paid_until_ts DESC LIMIT 1",
+                (username.lower(),),
+            )
+            return cur.fetchone()
+
+    def add_payment(self, user_id: int, amount: float, hours: float, mode: str, source: str, status: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO payments (user_id, amount, hours, mode, source, status, ts) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (user_id, amount, hours, mode, source, status, time.time()),
+            )
+            self._conn.commit()
+
+    def last_auto_open(self, user_id: int) -> float:
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT ts FROM payments WHERE user_id=? AND source='auto' AND status='opened' ORDER BY ts DESC LIMIT 1",
+                (user_id,),
+            )
+            row = cur.fetchone()
+            return row["ts"] if row else 0.0
+
+    def mark_payment_status(self, user_id: int, status: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE payments SET status=? WHERE id=(SELECT MAX(id) FROM payments WHERE user_id=? AND source='auto')",
+                (status, user_id),
+            )
+            self._conn.commit()
+
     def add_history(self, user_id: int, role: str, direction: str, text: str) -> None:
         with self._lock:
             self._conn.execute(
@@ -412,8 +462,90 @@ class SoulTalkBot:
         self._watcher_stop = threading.Event()
         self._pending_pay = {}
         self._register_handlers()
+
+    # ---- тарифы и разбор чека ----
+    TARIFFS = {50: (24.0, "one"), 200: (24.0, "all"), 300: (72.0, "all")}
+
+    def auto_confirm_kb(self, uid: int) -> InlineKeyboardMarkup:
+        kb = InlineKeyboardMarkup()
+        kb.row(InlineKeyboardButton("✅ Перевод сверил", callback_data="payok:" + str(uid) + ":auto:0"))
+        kb.row(InlineKeyboardButton("❌ Отозвать доступ", callback_data="payrevoke:" + str(uid)))
+        return kb
+
+    def _parse_check(self, text: str):
+        t = text.lower().replace(",", " ")
+        amounts = []
+        for x in re.findall(r"\d+(?:\.\d{1,2})?", t):
+            try:
+                v = float(x)
+            except ValueError:
+                continue
+            if v in (50.0, 200.0, 300.0):
+                amounts.append(int(v))
+        codes = [x for x in re.findall(r"\b\d{4}\b", t) if int(x) not in (50, 200, 300)]
+        if len(set(amounts)) != 1 or len(set(codes)) > 1:
+            return (None, None)
+        return (amounts[0], codes[0] if codes else None)
+
+    def _auto_open_by_check(self, m, amount: int, code_seen: str, role: str) -> bool:
+        """Возвращает True, если заявка обработана (доступ открыт или чек отклонён)."""
+        bot = self.bot
+        uid = m.chat.id
+        code = str(uid)[-4:].zfill(4)
+        plan = self.TARIFFS.get(amount)
+        if plan is None:
+            return False
+        if code_seen != code:
+            self.notify_moderator_paid(uid, (m.from_user.first_name or ""), (m.from_user.username or ""), role, code)
+            self.db.add_payment(uid, float(amount), 0.0, "none", "check", "rejected_code")
+            bot.send_message(
+                uid,
+                "Сумму вижу, но код не совпал. Убедись, что в сообщении к переводу вписан именно твой код: "
+                + code + ". Переведи заново с этим кодом и пришли чек текстом: сумма, код.",
+            )
+            return True
+        last = self.db.last_auto_open(uid)
+        if last and time.time() - last < 20 * 3600:
+            self.notify_moderator_paid(uid, (m.from_user.first_name or ""), (m.from_user.username or ""), role, code)
+            bot.send_message(uid, "Чек получил. Раньше за сутки я уже открывал тебе доступ — этот проверит модератор вручную.")
+            return True
+        hours, mode = plan
+        row = self.db.get(uid)
+        grant_role = role if mode == "one" else (row["role"] if row else DEFAULT_ROLE)
+        until = self.db.grant(uid, hours, mode, grant_role)
+        if not until:
+            return False
+        self.db.add_payment(uid, float(amount), hours, mode, "auto", "opened")
+        from datetime import datetime
+        dt = datetime.fromtimestamp(until).strftime("%d.%m %H:%M")
+        scope = "все специалисты" if mode == "all" else ROLES_PROMPT_TITLE.get(grant_role, grant_role)
+        bot.send_message(
+            uid,
+            "✨ Чек принял — доступ открыт автоматически (" + scope + "), до " + dt + ".\n"
+            "Модератор сверит перевод. Если что-то будет не так — он поправит и напишет. Приятного разговора!",
+            reply_markup=self.roles_kb(),
+        )
+        for mid in self.config.moderator_ids:
+            try:
+                self.bot.send_message(
+                    mid,
+                    "🤖 Автооткрытие по чеку\n"
+                    "Пользователь: " + str(uid) + " (" + (m.from_user.first_name or "")
+                    + (" @" + m.from_user.username if m.from_user.username else "") + ")\n"
+                    "Сумма: " + str(amount) + " ₽ → " + scope + ", до " + dt + ". Код платежа: " + code + ".\n"
+                    "Сверь перевод по СБП. Если всё чисто — ничего делать не надо. Если нет — жми кнопку ниже.",
+                    reply_markup=self.auto_confirm_kb(uid),
+                )
+            except Exception:
+                pass
+        return True
     # ---- доступ ----
+    def is_mod(self, user_id: int) -> bool:
+        return user_id in self.config.moderator_ids
+
     def can_chat(self, row, role: str) -> bool:
+        if row["user_id"] in self.config.moderator_ids:
+            return True
         if row["paid_all"] == 1:
             return time.time() < row["paid_until_ts"]
         if row["paid_role"] == role:
@@ -421,6 +553,8 @@ class SoulTalkBot:
         return False
 
     def has_any_access(self, row) -> bool:
+        if row["user_id"] in self.config.moderator_ids:
+            return True
         return time.time() < row["paid_until_ts"]
 
     def is_banned(self, row) -> bool:
@@ -521,6 +655,9 @@ class SoulTalkBot:
             if row is None:
                 bot.send_message(m.chat.id, "Начни с команды /start.")
                 return
+            if self.is_mod(m.chat.id):
+                bot.send_message(m.chat.id, "♾ У тебя постоянный бесплатный доступ ко всем специалистам (модератор).")
+                return
             left = row["paid_until_ts"] - time.time()
             if left > 0:
                 h, mn = int(left // 3600), int((left % 3600) // 60)
@@ -541,14 +678,42 @@ class SoulTalkBot:
                 return
             parts = (m.text or "").split()
             if len(parts) < 3:
-                bot.send_message(m.chat.id, "Формат: /grant <user_id> <часы> [one|all]\nПример: /grant 12345 24 all")
+                bot.send_message(
+                    m.chat.id,
+                    "Формат: /grant <user_id|@username> <срок> [one|all]\n"
+                    "Срок: часы (24), дни (3d), недели (2w) или forever (10 лет).\n"
+                    "Примеры: /grant 12345 24 all · /grant 12345 3d one · /grant @user forever all",
+                )
                 return
-            try:
-                uid = int(parts[1])
-                hours = float(parts[2])
-                mode = parts[3] if len(parts) > 3 else "all"
-            except ValueError:
-                bot.send_message(m.chat.id, "Формат: /grant <user_id> <часы> [one|all]")
+            target = parts[1]
+            row = None
+            if target.startswith("@"):
+                row = self.db.find_by_username(target[1:])
+            elif target.lstrip("-").isdigit():
+                row = self.db.get(int(target))
+            if row is not None:
+                uid = row["user_id"]
+            else:
+                bot.send_message(m.chat.id, "Пользователь " + target + " не найден (он должен написать боту хоть раз).")
+                return
+            def _dur(tok: str):
+                tok = tok.lower().strip()
+                if tok in ("forever", "навсегда", "вечный"):
+                    return 87600.0  # 10 лет
+                mm = re.match(r"^(\d+(?:[.,]\d+)?)(h|d|w|ч|д|н)?$", tok)
+                if not mm:
+                    return None
+                val = float(mm.group(1).replace(",", "."))
+                unit = mm.group(2) or "h"
+                if unit in ("d", "д"):
+                    return val * 24.0
+                if unit in ("w", "н"):
+                    return val * 168.0
+                return val
+            hours = _dur(parts[2])
+            mode = parts[3].lower() if len(parts) > 3 else "all"
+            if hours is None or hours <= 0:
+                bot.send_message(m.chat.id, "Не понял срок. Примеры: 24, 3d, 2w, forever.")
                 return
             if mode not in ("one", "all"):
                 bot.send_message(m.chat.id, "Режим: one или all")
@@ -618,8 +783,9 @@ class SoulTalkBot:
             else:
                 self.db.unban(uid)
                 bot.send_message(m.chat.id, "✅ " + str(uid) + " разблокирован.")
+
         # ---- подтверждение оплаты модератором ----
-        @bot.callback_query_handler(func=lambda c: c.data.startswith("payok:") or c.data.startswith("payno:"))
+        @bot.callback_query_handler(func=lambda c: c.data.startswith("payok:") or c.data.startswith("payno:") or c.data.startswith("payrevoke:"))
         def on_pay_callback(c):
             if c.from_user.id not in cfg.moderator_ids:
                 self.bot.answer_callback_query(c.id, "Только для модератора.")
@@ -631,7 +797,30 @@ class SoulTalkBot:
             except (ValueError, IndexError):
                 self.bot.answer_callback_query(c.id, "Ошибка данных.")
                 return
+            if action == "payrevoke":
+                self.db.revoke(uid)
+                self.db.mark_payment_status(uid, "revoked")
+                self.bot.edit_message_text(
+                    chat_id=c.message.chat.id,
+                    message_id=c.message.message_id,
+                    text="❌ Автооткрытие отозвано, доступ у " + str(uid) + " закрыт.",
+                )
+                try:
+                    bot.send_message(uid, "Модератор проверил твой перевод и не нашёл его — доступ отозван. Проверь сумму и номер, и пришли снова «оплатил» вместе с чеком.")
+                except Exception:
+                    pass
+                self.bot.answer_callback_query(c.id, "Доступ отозван.")
+                return
             if action == "payok":
+                if len(parts) > 2 and parts[2] == "auto":
+                    self.db.mark_payment_status(uid, "confirmed")
+                    self.bot.edit_message_text(
+                        chat_id=c.message.chat.id,
+                        message_id=c.message.message_id,
+                        text="✅ Автооткрытие подтверждено: перевод сверил модератор.",
+                    )
+                    self.bot.answer_callback_query(c.id, "Подтверждено.")
+                    return
                 mode = parts[2] if len(parts) > 2 else "all"
                 hours = float(parts[3]) if len(parts) > 3 else 24.0
                 row = self.db.get(uid)
@@ -655,7 +844,7 @@ class SoulTalkBot:
                 except Exception:
                     pass
                 self.bot.answer_callback_query(c.id, "Доступ открыт.")
-            else:
+            elif action == "payno":
                 self.bot.edit_message_text(
                     chat_id=c.message.chat.id,
                     message_id=c.message.message_id,
@@ -715,12 +904,33 @@ class SoulTalkBot:
             low = text.lower()
             role = row["role"] if row["role"] in ROLE_PROMPTS else DEFAULT_ROLE
             # заявка на оплату
-            if low in ("оплатил", "оплатила", "оплатил(а)"):
+            if low.startswith("оплатил"):
                 code = str(m.chat.id)[-4:].zfill(4)
+                amount, code_seen = self._parse_check(text)
+                if amount and self.config.auto_open and self._auto_open_by_check(m, amount, code_seen, role):
+                    return
+                if amount and not self.config.auto_open:
+                    self._pending_pay[m.chat.id] = time.time()
+                    self.notify_moderator_paid(m.chat.id, (m.from_user.first_name or ""), (m.from_user.username or ""), role, code)
+                    bot.send_message(m.chat.id, "Чек получил — передал модератору. Он сверит перевод и откроет доступ 🙂")
+                    return
                 self._pending_pay[m.chat.id] = time.time()
                 self.notify_moderator_paid(m.chat.id, (m.from_user.first_name or ""), (m.from_user.username or ""), role, code)
-                bot.send_message(m.chat.id, "Принял! Переведи сумму по СБП и обязательно добавь в сообщение к переводу код " + code + " — так я свяжу оплату именно с тобой. После перевода пришли мне скриншот, если несложно — модератор подтвердит быстрее. Как проверит, доступ откроется сам 🙂")
+                bot.send_message(
+                    m.chat.id,
+                    "Принял! Переведи сумму по СБП и обязательно добавь в сообщение к переводу код " + code + " — так я свяжу оплату именно с тобой.\n\n"
+                    "После перевода пришли сюда чек — скриншот или текстом: сумма и код, например «200, код " + code + "». Модератор сверит и откроет доступ 🙂",
+                )
                 return
+            if self._pending_pay.get(m.chat.id, 0) >= time.time() - 6 * 3600:
+                amount, code_seen = self._parse_check(text)
+                if amount:
+                    self._pending_pay.pop(m.chat.id, None)
+                    if self.config.auto_open and self._auto_open_by_check(m, amount, code_seen, role):
+                        return
+                    self.notify_moderator_paid(m.chat.id, (m.from_user.first_name or ""), (m.from_user.username or ""), role, str(m.chat.id)[-4:].zfill(4))
+                    bot.send_message(m.chat.id, "Чек получил — передал модератору. Он сверит перевод и откроет доступ 🙂")
+                    return
             if not self.can_chat(row, role):
                 if self.has_any_access(row) and row["paid_role"]:
                     cur = ROLES_PROMPT_TITLE.get(row["paid_role"], "")
@@ -820,7 +1030,7 @@ class SoulTalkBot:
         _signal.signal(_signal.SIGINT, _shutdown)
         while True:
             try:
-                self.bot.polling(none_stop=True, interval=1, timeout=60, long_polling_timeout=30)
+                self.bot.infinity_polling(timeout=60, long_polling_timeout=30, skip_pending=True)
             except Exception as e:  # noqa: BLE001
                 if self._watcher_stop.is_set():
                     break
@@ -839,15 +1049,20 @@ def main() -> int:
         print("\n" + str(e) + "\n", file=sys.stderr)
         return 2
     logger = setup_logging(os.getenv("LOG_LEVEL", "INFO"))
-    try:
-        app = SoulTalkBot(config, logger)
-        app.run()
-    except KeyboardInterrupt:
-        logger.info("Keyboard interrupt")
-    except Exception as e:  # noqa: BLE001
-        logger.critical("Критическая ошибка: " + str(e), exc_info=True)
-        return 1
-    return 0
+    delay = 5
+    while True:
+        try:
+            app = SoulTalkBot(config, logger)
+            app.run()
+            logger.info("Бот остановлен штатно — перезапускаюсь.")
+            delay = 5
+        except KeyboardInterrupt:
+            logger.info("Keyboard interrupt — выходим.")
+            return 0
+        except Exception as e:  # noqa: BLE001
+            logger.critical("Критическая ошибка: " + str(e), exc_info=True)
+        time.sleep(delay)
+        delay = min(delay * 2, 300)
 
 
 if __name__ == "__main__":
