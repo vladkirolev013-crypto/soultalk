@@ -125,7 +125,8 @@ ROLE_PROMPTS = {
             "При признаках серьёзного состояния (панические атаки, тяжёлая депрессия, зависимости) — мягко советуй живого специалиста.\n\n"
         ) + COMMON_RULES,
         "temp": 0.6,
-    },    "tarot": {
+    },
+    "tarot": {
         "title": "🔮 Таро Изольда",
         "system": (
             "Ты — Изольда, гадалка на картах Таро. Тонкая, загадочная, тёплая. Ты говоришь красиво и образно, "
@@ -241,6 +242,7 @@ class DB:
                 """
             )
             self._conn.commit()
+
     def get(self, user_id: int):
         with self._lock:
             cur = self._conn.execute("SELECT * FROM users WHERE user_id=?", (user_id,))
@@ -539,6 +541,7 @@ class SoulTalkBot:
             except Exception:
                 pass
         return True
+
     # ---- доступ ----
     def is_mod(self, user_id: int) -> bool:
         return user_id in self.config.moderator_ids
@@ -618,6 +621,7 @@ class SoulTalkBot:
         )
         kb.row(InlineKeyboardButton("❌ Отклонить", callback_data="payno:" + str(user_id)))
         return kb
+
     # ---- хендлеры ----
     def _register_handlers(self) -> None:
         bot = self.bot
@@ -887,6 +891,7 @@ class SoulTalkBot:
                         "Чтобы говорить с «" + new + "», нужен отдельный тариф (или тариф «все специалисты»).\n\n"
                         + self.payment_text(role),
                     )
+
         # ---- обычные сообщения ----
         @bot.message_handler(content_types=["text"])
         def on_text(m):
